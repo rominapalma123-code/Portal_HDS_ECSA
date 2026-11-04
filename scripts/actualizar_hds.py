@@ -1,136 +1,96 @@
-"""Actualiza extractos desde los PDF públicos ya vinculados. No infiere peligros ni asigna PDF por similitud."""
+"""Relee todos los PDF del inventario de Drive y conserva las fichas ante fallos parciales.
+La detección de nuevos archivos requiere actualizar catalogo-drive.json o configurar
+GOOGLE_DRIVE_API_KEY para la enumeración opcional de carpetas públicas.
+"""
 from __future__ import annotations
-import base64
+import argparse,json,os,time,urllib.request,urllib.parse,re
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
-import hashlib
-import json
 from pathlib import Path
-import re
-from urllib.parse import urlparse, parse_qs, unquote
-from urllib.request import Request, urlopen
-import fitz
+from catalogo_hds import extract,read_documents,write_bundles,make_catalog,assignment,norm
+ROOT=Path(__file__).resolve().parents[1]
 
-ROOT = Path(__file__).resolve().parents[1]
-DATA_PATH = ROOT / 'data.js'
-HEADING = re.compile(r'(?i)^(?:SECCI[ÓO]N\s*)?(1[0-6]|[1-9])\s*[.\-:]\s*[-:]?\s*(?!\d)(?:Identifica|Composici|Primeros|Procedimiento|Medidas|Manipulaci|Controles|Control de|Propiedades|Estabilidad|Informaci|Consideraciones|Otras)')
-TEXT_HEADING = re.compile(r'(?i)(?:SECCI[ÓO]N\s*)?\b(1[0-6]|[1-9])\s*[.\-:]\s*[-:]?\s*(?!\d)(Identifica(?:ción|cion)|Composici[oó]n|Primeros auxilios|Procedimientos de emergencia y primeros auxilios|Medidas|Procedimiento en caso|Manipulaci[oó]n|Controles|Control de|Propiedades|Estabilidad|Informaci[oó]n|Consideraciones|Otras informaciones)[^\n]{0,100}')
+def discover(previous,key):
+    """Google Drive API v3, con paginación. No supone que 100 archivos sean toda la carpeta."""
+    root=previous['rootFolderId'];queue=[(root,'','')];folders=[];files=[];seen=set()
+    while queue:
+        ident,path,area=queue.pop(0)
+        if ident in seen:continue
+        seen.add(ident);token=None
+        while True:
+            query={'key':key,'q':f"'{ident}' in parents and trashed = false",'fields':'files(id,name,mimeType,webViewLink),nextPageToken','pageSize':'1000'}
+            if token:query['pageToken']=token
+            request=urllib.request.Request('https://www.googleapis.com/drive/v3/files?'+urllib.parse.urlencode(query),headers={'User-Agent':'Portal-HDS/2.0'})
+            with urllib.request.urlopen(request,timeout=60)as response:page=json.load(response)
+            for f in page.get('files',[]):
+                if f['mimeType']=='application/vnd.google-apps.folder':
+                    child_path=path+'/'+f['name']if path else f['name'];child_area=area or f['name'];queue.append((f['id'],child_path,child_area));folders.append({'id':f['id'],'path':child_path,'areaFolder':child_area})
+                elif f['mimeType']=='application/pdf':files.append({'id':f['id'],'title':f['name'],'url':f.get('webViewLink')or'https://drive.google.com/file/d/'+f['id']+'/view','folderId':ident,'folderPath':path or 'Carpeta raíz','areaFolder':area or 'Sin área en carpeta'})
+            token=page.get('nextPageToken')
+            if not token:break
+    if not files:raise ValueError('Drive no devolvió PDF; se conserva el inventario anterior para evitar vaciar el catálogo.')
+    from datetime import datetime,timezone
+    return {**previous,'inventoryDate':datetime.now(timezone.utc).date().isoformat(),'folders':folders,'files':files}
 
-def read_assignment(source, name):
-    marker = name + ' = '
-    position = source.index(marker) + len(marker)
-    return json.JSONDecoder().raw_decode(source[position:])[0]
-
-def drive_id(url):
-    parsed = urlparse(url)
-    if parsed.scheme != 'https' or parsed.hostname != 'drive.google.com':
-        raise ValueError('Se requiere un enlace HTTPS de Google Drive: ' + url)
-    match = re.search(r'/file/d/([A-Za-z0-9_-]+)', parsed.path)
-    ident = match.group(1) if match else parse_qs(parsed.query).get('id', [''])[0]
-    if not re.fullmatch(r'[A-Za-z0-9_-]+', ident):
-        raise ValueError('No se pudo identificar el PDF: ' + url)
-    return ident
-
-def process(ident, url, previous, product):
-    request = Request('https://drive.google.com/uc?export=download&id=' + ident,
-                      headers={'User-Agent': 'Portal-HDS/1.0'})
-    with urlopen(request, timeout=60) as response:
-        content_type = response.headers.get('Content-Type', '')
-        binary = response.read(30 * 1024 * 1024 + 1)
-        disposition = response.headers.get('Content-Disposition', '')
-    if len(binary) > 30 * 1024 * 1024:
-        raise ValueError(product + ': PDF mayor a 30 MB; revisar manualmente.')
-    if not binary.startswith(b'%PDF'):
-        raise ValueError(product + ': Drive no entregó un PDF. Revisar el permiso de lectura del enlace. ' + content_type)
-    digest = hashlib.sha256(binary).hexdigest()
-    if previous and previous.get('sha256') == digest:
-        return ident, previous, False
-    pdf = fitz.open(stream=binary, filetype='pdf')
-    if pdf.needs_pass:
-        raise ValueError(product + ': PDF protegido con contraseña.')
-    text = '\n'.join(page.get_text(sort=True) for page in pdf)
-    text = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f]', '', text)
-    headings = list(TEXT_HEADING.finditer(text))
-    sections = {}
-    for i, match in enumerate(headings):
-        title = match.group(0)
-        lower = title.lower()
-        kind = ('hazards' if 'identifica' in lower and 'peligro' in lower else
-                'components' if 'composici' in lower else
-                'aid' if 'primeros auxilios' in lower else None)
-        if kind and kind not in sections:
-            end = headings[i+1].start() if i+1 < len(headings) else len(text)
-            sections[kind] = {'title': title.strip(), 'text': text[match.end():end].strip()}
-    # Fail closed rather than replace a usable record with guessed or missing medical information.
-    if any(not sections.get(k, {}).get('text') for k in ('hazards', 'components', 'aid')):
-        raise ValueError(product + ': no se pudieron reconocer las secciones de peligros, composición y primeros auxilios. Se conserva la versión publicada hasta revisar el PDF.')
-    anchors = []
-    for pn, page in enumerate(pdf):
-        for block in page.get_text('dict')['blocks']:
-            for line in block.get('lines', []):
-                line_text = ''.join(span['text'] for span in line['spans']).strip()
-                if HEADING.search(line_text):
-                    anchors.append({'page': pn, 'y': line['bbox'][1], 'text': line_text})
-    anchors.sort(key=lambda a: (a['page'], a['y']))
-    start = next((a for a in anchors if 'identifica' in a['text'].lower() and 'peligro' in a['text'].lower()), None)
-    if not start:
-        raise ValueError(product + ': no se pudo localizar visualmente el apartado de peligros.')
-    nexts = [a for a in anchors if (a['page'], a['y']) > (start['page'], start['y']) and not ('identifica' in a['text'].lower() and 'peligro' in a['text'].lower())]
-    end = nexts[0] if nexts else {'page': start['page'] + 1, 'y': 0}
-    images = []
-    for pn in range(start['page'], min(end['page'] + 1, len(pdf))):
-        page = pdf[pn]
-        top = max(28, start['y']-5) if pn == start['page'] else 55
-        bottom = end['y']-5 if pn == end['page'] else page.rect.height-40
-        if bottom-top < 20:
-            continue
-        rect = fitz.Rect(35, top, page.rect.width-30, bottom)
-        pix = page.get_pixmap(matrix=fitz.Matrix(1.5, 1.5), clip=rect)
-        images.append({'page': pn+1, 'data': 'data:image/jpeg;base64,' + base64.b64encode(pix.tobytes('jpeg', jpg_quality=82)).decode()})
-    if not images:
-        raise ValueError(product + ': no se generó una imagen de la señalización del PDF.')
-    for kind, word in [('components', 'composici'), ('aid', 'primeros')]:
-        anchor = next((a for a in anchors if word in a['text'].lower()), None)
-        if anchor:
-            sections[kind]['page'] = anchor['page'] + 1
-    sections['hazards']['page'] = start['page'] + 1
-    dates = re.findall(r'(?i)Fecha de (?:versi[oó]n|emisi[oó]n|revisi[oó]n)\s*:?\s*([^\n]{1,70})', text[:3000])
-    name_match = re.search(r'filename\*?=(?:UTF-8\x27\x27)?"?([^";]+)', disposition)
-    filename = unquote(name_match.group(1)).strip() if name_match else (previous or {}).get('fileName', product + '.pdf')
-    record = {'id': ident, 'url': url, 'fileName': filename,
-              'processedAt': datetime.now(timezone.utc).date().isoformat(),
-              'documentDate': dates[0].strip() if dates else '',
-              'sha256': digest, 'sections': sections, 'labelImages': images}
-    # A reviewed summary is version-specific. It is not carried across a changed PDF hash.
-    pdf.close()
-    return ident, record, True
+def download(meta):
+    request=urllib.request.Request('https://drive.google.com/uc?'+urllib.parse.urlencode({'export':'download','id':meta['id']}),headers={'User-Agent':'Portal-HDS/2.0'})
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(request,timeout=70)as response:binary=response.read(40*1024*1024+1)
+            if not binary.startswith(b'%PDF'):raise ValueError('Drive no entregó un PDF público. Revisar el acceso por enlace.')
+            if len(binary)>40*1024*1024:raise ValueError('PDF mayor a 40 MB; requiere revisión')
+            return meta,binary,None
+        except Exception as error:
+            if attempt==2:return meta,None,str(error)
+            time.sleep(attempt+1)
 
 def main():
-    source = DATA_PATH.read_text(encoding='utf-8')
-    products = read_assignment(source, 'window.HDS_DATA')
-    documents = read_assignment(source, 'window.HDS_DOCUMENTS')
-    targets = {}
-    for product in products:
-        if product.get('hdsUrl'):
-            ident = drive_id(product['hdsUrl'])
-            targets.setdefault(ident, (product['hdsUrl'], product['producto']))
-    def task(item):
-        ident, (url, product) = item
-        return process(ident, url, documents.get(ident), product)
-    # Nothing is written unless every linked PDF passes its checks.
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        results = list(pool.map(task, targets.items()))
-    updated = sum(changed for _, _, changed in results)
-    if not updated:
-        print(f'Sin cambios en las {len(targets)} HDS enlazadas.')
-        return
-    current = {ident: record for ident, record, _ in results}
-    output = 'window.HDS_DATA = ' + json.dumps(products, ensure_ascii=False, indent=2) + ';\n'
-    output += '\n// Extractos e imágenes del PDF fuente; no se calculan valores NFPA.\nwindow.HDS_DOCUMENTS = ' + json.dumps(current, ensure_ascii=False, separators=(',', ':')) + ';\n'
-    temporary = DATA_PATH.with_suffix('.js.tmp')
-    temporary.write_text(output, encoding='utf-8')
-    temporary.replace(DATA_PATH)
-    print(f'{updated} HDS actualizadas. Se conservaron los {len(products)} registros de planta.')
-
-if __name__ == '__main__':
-    main()
+    parser=argparse.ArgumentParser();parser.add_argument('--offline-dir',type=Path);args=parser.parse_args()
+    manifest=json.loads((ROOT/'catalogo-drive.json').read_text(encoding='utf-8'));previous=read_documents(ROOT);crosswalk=json.loads((ROOT/'maestro-vinculos.json').read_text(encoding='utf-8')).get('matches',{});failures=[]
+    if os.environ.get('GOOGLE_DRIVE_API_KEY')and not args.offline_dir:
+        try:manifest=discover(manifest,os.environ['GOOGLE_DRIVE_API_KEY'])
+        except Exception as error:failures.append({'phase':'inventory','error':str(error).split('?')[0]});print('::warning::No se actualizó el inventario de carpetas; se mantiene la copia anterior.')
+    else:print('Inventario de carpetas: copia de '+manifest.get('inventoryDate','fecha no registrada')+'. Sin GOOGLE_DRIVE_API_KEY no se detectan nuevos archivos automáticamente.')
+    master=assignment((ROOT/'data.js').read_text(encoding='utf-8'),'window.HDS_DATA')
+    def product_key(value):return re.sub(r'[^a-z0-9]','',norm(value or ''))
+    documents={};changed=0
+    def offline(meta):
+        try:return meta,(args.offline_dir/(meta['id']+'.pdf')).read_bytes(),None
+        except Exception as error:return meta,None,str(error)
+    # Only network transfer uses threads. PDF parsing remains sequential (PyMuPDF is not thread-safe).
+    with ThreadPoolExecutor(max_workers=4)as pool:
+        for meta,binary,error in pool.map(offline if args.offline_dir else download,manifest['files']):
+            prev=previous.get(meta['id'])
+            if error:
+                failures.append({'id':meta['id'],'name':meta['title'],'error':error})
+                if prev:documents[meta['id']]=prev
+                continue
+            try:
+                doc=extract(binary,meta,prev)
+                same_version=bool(prev and prev['sha256']==doc['sha256'])
+                if same_version:
+                    doc['placements']=prev.get('placements',[]);doc['storageReferences']=prev.get('storageReferences',[])
+                else:
+                    # New/replaced PDFs do not inherit source-version-specific location matches or summaries.
+                    doc['placements']=[];doc['storageReferences']=[]
+                    if not prev and meta['id']in crosswalk:
+                        doc['placements']=crosswalk[meta['id']].get('placements',[]);doc['storageReferences']=crosswalk[meta['id']].get('storageReferences',[])
+                    if doc.get('documentType')=='HDS':
+                        exact=[p for p in master if product_key(p['producto'])==product_key(doc.get('productName'))]
+                        doc['placements']=[{'producto':p['producto'],'area':p['area'],'ubicacion':p['ubicacion'],'estado':p.get('estado',''),'sheet':p.get('masterSheet','Matriz SUSPEL'),'row':p.get('masterRow'),'method':'Nombre explícito coincide exactamente con el maestro'}for p in exact]
+                    changed+=1
+                documents[meta['id']]=doc
+            except Exception as exc:
+                failures.append({'id':meta['id'],'name':meta['title'],'error':str(exc)})
+                if prev:documents[meta['id']]=prev
+    if not documents:raise RuntimeError('No se pudo conservar ni leer ningún documento; no se publican datos vacíos.')
+    for product in master:
+        candidates=[d for d in documents.values()if d.get('documentType')=='HDS'and any(p.get('row')==product.get('masterRow')for p in d.get('placements',[]))]
+        product['hdsCandidates']=[{'id':d['id'],'name':d['fileName'],'url':d['url'],'date':d.get('documentDate','')}for d in candidates]
+        if not product.get('hdsUrl')and len({d['sha256']for d in candidates})==1:product['hdsUrl']=candidates[0]['url']
+    (ROOT/'data.js').write_text('window.HDS_DATA = '+json.dumps(master,ensure_ascii=False,indent=2)+';\nwindow.HDS_DOCUMENTS = {};\n',encoding='utf-8')
+    write_bundles(ROOT,documents);make_catalog(ROOT,manifest,documents)
+    (ROOT/'catalogo-drive.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding='utf-8')
+    status={'catalogued':len(manifest['files']),'readableRecords':len(documents),'changed':changed,'failures':failures,'discoveryEnabled':bool(os.environ.get('GOOGLE_DRIVE_API_KEY'))};(ROOT/'estado-sincronizacion.json').write_text(json.dumps(status,ensure_ascii=False,indent=2),encoding='utf-8')
+    print(f"{len(documents)} documentos conservados o leídos; {changed} versiones nuevas; {len(failures)} incidencias.")
+    if failures:print('::warning::Algunos PDF no se actualizaron. Se conservaron sus lecturas anteriores; revisar estado-sincronizacion.json.')
+if __name__=='__main__':main()
